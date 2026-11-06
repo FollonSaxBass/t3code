@@ -44,6 +44,7 @@ describe("UsageLimitsPooled ChatGPT usage card", () => {
         EnvironmentId.make("desk"),
         {
           entry: { target: { label: "Desk" } },
+          connection: { phase: "available" },
           serverConfig: {
             providers: [
               managedChatGpt("chatgpt_work", "ChatGPT Work"),
@@ -82,6 +83,7 @@ describe("UsageLimitsPooled next refill", () => {
         EnvironmentId.make("desk"),
         {
           entry: { target: { label: "Desk" } },
+          connection: { phase: "available" },
           serverConfig: {
             providers: [
               account("Work", 20, "2026-10-25T17:00:00.000Z"),

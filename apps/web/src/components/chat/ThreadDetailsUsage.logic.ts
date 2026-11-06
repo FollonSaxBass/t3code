@@ -103,6 +103,7 @@ function hubPool(
       CARD_ENVIRONMENT,
       {
         entry: { target: { label: "" } },
+        connection: { phase: "available" },
         serverConfig: { providers: signedIn, usageLimitSources: routed },
       },
     ],
