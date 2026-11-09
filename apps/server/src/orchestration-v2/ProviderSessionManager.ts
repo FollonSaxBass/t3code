@@ -3809,6 +3809,7 @@ export const layerWithOptions = (
             const key = sessionKey(input.providerSessionId);
             const currentEntry = (yield* Ref.get(sessions)).get(key);
             let detachedProviderThreads: ReadonlyArray<OrchestrationV2ProviderThread> = [];
+            let reboundAwayIds: ReadonlySet<string> = new Set();
             if (currentEntry?.supportsMultipleProviderThreads === true) {
               const projection = yield* Effect.option(
                 projectionStore.getThreadRecords(input.threadId, [
@@ -3822,7 +3823,18 @@ export const layerWithOptions = (
                     .filter((thread) => thread.providerSessionId === input.providerSessionId)
                     .map((thread) => [thread.id, thread] as const),
                 );
-                detachedProviderThreads = [...providerThreads.values()];
+                // An account change rebinds the projected thread before this detach runs;
+                // the native writer still lives here until this session unloads it.
+                const reboundAway = projection.value.providerThreads.flatMap((thread) => {
+                  const loaded = currentEntry.idleThreadUnloads.get(thread.id);
+                  return loaded !== undefined &&
+                    loaded.threadId === input.threadId &&
+                    !providerThreads.has(thread.id)
+                    ? [loaded.providerThread]
+                    : [];
+                });
+                detachedProviderThreads = [...providerThreads.values(), ...reboundAway];
+                reboundAwayIds = new Set(reboundAway.map((thread) => thread.id));
                 const activeTurns = projection.value.providerTurns.filter(
                   (turn) => turn.status === "running" && providerThreads.has(turn.providerThreadId),
                 );
@@ -3979,7 +3991,12 @@ export const layerWithOptions = (
                     // Detaching cancels the idle unload, so archive a delivered child here instead.
                     const archive = (yield* delegatedChildArchive(ownerThreadId)) === "ready";
                     const unload = (archiveThread: boolean) =>
-                      unloadThread({ providerThread, archive: archiveThread }).pipe(
+                      unloadThread({
+                        providerThread,
+                        archive: archiveThread,
+                        // Another account resumes this thread next; wait for the writer to close.
+                        ...(reboundAwayIds.has(providerThread.id) ? { awaitClosed: true } : {}),
+                      }).pipe(
                         Effect.timeout(UNLOAD_THREAD_TIMEOUT_MS),
                       );
                     yield* unload(archive).pipe(

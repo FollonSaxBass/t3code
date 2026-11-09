@@ -260,6 +260,7 @@ interface TestProviderRuntimeState {
   readonly interruptCount: number;
   readonly resumeCount: number;
   readonly unloadedNativeThreadIds: ReadonlyArray<string>;
+  readonly awaitedCloseNativeThreadIds: ReadonlyArray<string>;
   readonly eventQueues: ReadonlyMap<
     string,
     Queue.Queue<ProviderAdapter.ProviderAdapterV2Event, Cause.Done>
@@ -272,6 +273,7 @@ const emptyState: TestProviderRuntimeState = {
   interruptCount: 0,
   resumeCount: 0,
   unloadedNativeThreadIds: [],
+  awaitedCloseNativeThreadIds: [],
   eventQueues: new Map(),
 };
 
@@ -665,7 +667,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
               ...current,
               interruptCount: current.interruptCount + 1,
             })).pipe(Effect.andThen(options.interruptTurn ?? Effect.void)),
-          unloadThread: ({ providerThread, archive }) =>
+          unloadThread: ({ providerThread, archive, awaitClosed }) =>
             (options.beforeUnload ?? Effect.void).pipe(
               Effect.andThen(
                 Ref.update(state, (current) => ({
@@ -674,6 +676,13 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
                     ...current.unloadedNativeThreadIds,
                     providerThread.nativeThreadRef?.nativeId ?? "",
                   ],
+                  awaitedCloseNativeThreadIds:
+                    awaitClosed === true
+                      ? [
+                          ...current.awaitedCloseNativeThreadIds,
+                          providerThread.nativeThreadRef?.nativeId ?? "",
+                        ]
+                      : current.awaitedCloseNativeThreadIds,
                 })),
               ),
               Effect.andThen(
@@ -6298,6 +6307,75 @@ it.effect(
       );
     }),
 );
+
+it.effect(
+  "ProviderSessionManagerV2 unloads a loaded thread already rebound to another account's session",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const projectId = yield* idAllocator.allocate.project({
+          fixtureName: "provider-session-manager-account-rebind",
+        });
+        const threadId = yield* idAllocator.allocate.thread({
+          fixtureName: "provider-session-manager-account-rebind",
+          projectId,
+        });
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        const nextSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: ProviderInstanceId.make("codex-other-account"),
+        });
+        const providerThread = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          now,
+        });
+        const providerThreadUpdated = (payload: OrchestrationV2ProviderThread) =>
+          Effect.gen(function* () {
+            return {
+              id: yield* idAllocator.allocate.event({ threadId }),
+              type: "provider-thread.updated" as const,
+              threadId,
+              driver: CODEX_DRIVER,
+              occurredAt: now,
+              payload,
+            };
+          });
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId, now }),
+            yield* providerThreadUpdated(providerThread),
+          ],
+        });
+        const runtime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* runtime.resumeThread({ providerThread, threadId, modelSelection, runtimePolicy });
+
+        // The account-change command commits the rebinding before the old session's detach runs.
+        yield* eventSink.write({
+          events: [
+            yield* providerThreadUpdated({ ...providerThread, providerSessionId: nextSessionId }),
+          ],
+        });
+        yield* manager.detach({ providerSessionId, threadId });
+
+        assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, ["native-thread"]);
+        assert.deepEqual((yield* Ref.get(state)).awaitedCloseNativeThreadIds, ["native-thread"]);
+      }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 1000 })), Effect.scoped);
+    }),
+);
+
 it.effect(
   "ProviderSessionManagerV2 unloads the handoff thread and keeps its child with background work loaded",
   () =>
