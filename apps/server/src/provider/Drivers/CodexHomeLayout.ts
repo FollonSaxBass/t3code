@@ -29,13 +29,17 @@ const KNOWN_SHARED_DIRECTORIES = [
   "thread-writer-locks",
 ] as const;
 
-// auth.lock guards the shadow home's private auth.json.
-const PRIVATE_ENTRY_NAMES = new Set(["auth.json", "auth.lock", "models_cache.json"]);
+// Keep auth files, locks, and backups local to each home.
+const AUTH_LIKE_ENTRY_NAME = /^auth(?:$|[._-])/i;
 // Codex writes originator-partitioned catalogs as models_cache.<originator>.json.
 const PARTITIONED_MODELS_CACHE_PATTERN = /^models_cache\.[^.]+\.json$/;
 
 function isPrivateEntryName(entryName: string): boolean {
-  return PRIVATE_ENTRY_NAMES.has(entryName) || PARTITIONED_MODELS_CACHE_PATTERN.test(entryName);
+  return (
+    AUTH_LIKE_ENTRY_NAME.test(entryName) ||
+    entryName === "models_cache.json" ||
+    PARTITIONED_MODELS_CACHE_PATTERN.test(entryName)
+  );
 }
 
 // Finder maintains metadata separately for each directory, including shadow homes.
