@@ -35,6 +35,11 @@ export class BackgroundPolicy extends Context.Service<
     ) => Effect.Effect<void>;
     readonly snapshot: Effect.Effect<BackgroundPolicySnapshot>;
     readonly shouldRunScopeWork: (scope: BackgroundScope) => Effect.Effect<boolean>;
+    /**
+     * Unattended work needs no client and ignores the screen lock; suspension, thermal pressure
+     * and the low-power and battery pauses still apply.
+     */
+    readonly shouldRunUnattendedWork: Effect.Effect<boolean>;
     readonly shouldRunOpportunisticWork: Effect.Effect<boolean>;
     /** Host power and lock state only, for server-owned work that no client lease asks for. */
     readonly shouldRunHostWork: Effect.Effect<boolean>;
@@ -268,6 +273,16 @@ export const make = Effect.fn("background.policy.make")(function* () {
     backgroundActivitySettings,
   ]).pipe(Effect.map(([hostPower, settings]) => !isHostConstrained(hostPower, settings)));
 
+  const shouldRunUnattendedWork = Effect.all([
+    hostPowerMonitor.snapshot,
+    backgroundActivitySettings,
+  ]).pipe(
+    Effect.map(
+      ([hostPower, settings]) =>
+        !isHostConstrained(hostPower, { ...settings, pauseWhenHostLocked: false }),
+    ),
+  );
+
   const shouldRunOpportunisticWork = Effect.map(
     snapshot,
     (current) => current.shouldRunOpportunisticWork,
@@ -297,6 +312,7 @@ export const make = Effect.fn("background.policy.make")(function* () {
     removeRpcClient,
     snapshot,
     shouldRunScopeWork,
+    shouldRunUnattendedWork,
     shouldRunOpportunisticWork,
     shouldRunHostWork,
   });
