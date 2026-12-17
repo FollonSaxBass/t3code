@@ -4797,6 +4797,9 @@ export const layerWithOptions = (
           function* (input) {
             const key = sessionKey(input.providerSessionId);
             const currentEntry = (yield* Ref.get(sessions)).get(key);
+            const handoff = input.handoffProviderThread;
+            const handoffThreads = new Map<ProviderThreadId, OrchestrationV2ProviderThread>();
+            if (handoff?.nativeThreadRef != null) handoffThreads.set(handoff.id, handoff);
             let detachedProviderThreads: ReadonlyArray<OrchestrationV2ProviderThread> = [];
             if (currentEntry?.supportsMultipleProviderThreads === true) {
               const projection = yield* Effect.option(
@@ -4878,19 +4881,47 @@ export const layerWithOptions = (
                       ),
                   { concurrency: 1, discard: true },
                 );
+                // Steering can rebind the projection to another account before detach releases
+                // the source writer; a same-instance restart keeps upstream's idle release.
+                const loadedElsewhere = new Map(
+                  [...currentEntry.idleThreadUnloads].filter(
+                    ([id, loaded]) =>
+                      loaded.threadId === input.threadId &&
+                      !providerThreads.has(id) &&
+                      !handoffThreads.has(id),
+                  ),
+                );
+                if (loadedElsewhere.size > 0) {
+                  // The read above returns only threads still bound to this session. A failed
+                  // lookup fails the detach, so a retry can still find the source writer.
+                  const rebound = yield* projectionStore.getThreadRecords(
+                    input.threadId,
+                    ["providerThreads"],
+                    { providerThreadIds: [...loadedElsewhere.keys()] },
+                  );
+                  for (const thread of rebound.providerThreads) {
+                    const loaded = loadedElsewhere.get(thread.id);
+                    if (
+                      loaded !== undefined &&
+                      loaded.providerThread.providerInstanceId !== thread.providerInstanceId
+                    ) {
+                      handoffThreads.set(thread.id, loaded.providerThread);
+                    }
+                  }
+                }
               }
             }
-            const handoff = input.handoffProviderThread;
             // Keep the source attached until it confirms release so a retry can still find it.
-            if (handoff?.nativeThreadRef != null) {
+            if (handoffThreads.size > 0) {
               yield* threadAttachment.withLock(
                 threadAttachmentKey(input),
                 Effect.gen(function* () {
                   const entry = (yield* Ref.get(sessions)).get(key);
                   if (!entry?.supportsMultipleProviderThreads) return;
                   const unloadThread = entry.exposedRuntime.unloadThread;
-                  if (unloadThread !== undefined) {
-                    yield* unloadThread({ providerThread: handoff, awaitClosed: true }).pipe(
+                  if (unloadThread === undefined) return;
+                  for (const providerThread of handoffThreads.values()) {
+                    yield* unloadThread({ providerThread, awaitClosed: true }).pipe(
                       Effect.timeout(UNLOAD_THREAD_TIMEOUT_MS),
                     );
                   }
@@ -5007,7 +5038,7 @@ export const layerWithOptions = (
                 providerThreads: detachedProviderThreads.filter(
                   (providerThread) => providerThread.id !== handoff?.id,
                 ),
-                keepWithPendingWork: handoff !== undefined,
+                keepWithPendingWork: handoff !== undefined || handoffThreads.size > 0,
               });
             }
             yield* scheduleIdleRelease(input.providerSessionId);
