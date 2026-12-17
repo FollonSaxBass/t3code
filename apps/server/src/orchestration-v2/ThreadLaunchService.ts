@@ -335,6 +335,8 @@ export class ThreadLaunchService extends Context.Service<
       readonly commandId: CommandId;
       readonly projectId: ProjectId;
       readonly text: string;
+      /** The child runs here, so it gets no folder of its own. */
+      readonly checkout?: string | undefined;
     }) => Effect.Effect<
       string | undefined,
       OrchestrationDispatchCommandError | ManagedProjectFolders.ScratchFolderError
@@ -2209,11 +2211,12 @@ const make = Effect.gen(function* () {
 
   const admitChild: ThreadLaunchService["Service"]["admitChild"] = Effect.fn(
     "ThreadLaunchService.admitChild",
-  )(function* ({ commandId, projectId, text }) {
+  )(function* ({ commandId, projectId, text, checkout }) {
     yield* ProjectCloneTracker.rejectCommandsDuringClone(cloneTracker, {
       type: "thread.create",
       projectId,
     });
+    if (checkout !== undefined) return undefined;
     const threadId = ids.derive.delegatedTaskThread({ commandId });
     return Option.getOrUndefined(
       yield* managedFolders.folderForThread({ projectId, threadId, text }),
