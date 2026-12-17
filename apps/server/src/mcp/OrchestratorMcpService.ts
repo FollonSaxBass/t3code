@@ -130,6 +130,7 @@ import { placeholderThreadTitle } from "../orchestration-v2/placeholderThreadTit
 import { firstLineTitle } from "./firstLineTitle.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { resolveDelegateCheckout } from "./delegateCheckout.ts";
 import { isSnoozed } from "../orchestration-v2/ThreadSettlementService.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -3395,6 +3396,22 @@ const make = Effect.gen(function* () {
         input.interactionMode,
       );
       let workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
+      if (input.checkout !== undefined && input.isolation === "worktree") {
+        return yield* failure(
+          "invalid_request",
+          'Pass either checkout or isolation "worktree", not both.',
+        );
+      }
+      if (input.checkout !== undefined && !isRetryOfAcceptedDelegation) {
+        const project = yield* requireProject(parent.thread.projectId);
+        workspaceStrategy = {
+          type: "existing_worktree",
+          worktreePath: yield* resolveDelegateCheckout(project.workspaceRoot, input.checkout).pipe(
+            Effect.provideService(GitVcsDriver.GitVcsDriver, gitDriver),
+            Effect.provideService(ServerSettings.ServerSettingsService, serverSettings),
+          ),
+        };
+      }
       const childRepositories = Effect.fn("OrchestratorMcpService.childRepositories")(function* () {
         const repositories = yield* threadLaunch
           .childWorktreeRepositories({
