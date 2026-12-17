@@ -4236,6 +4236,9 @@ export const layerWithOptions = (
           function* (input) {
             const key = sessionKey(input.providerSessionId);
             const currentEntry = (yield* Ref.get(sessions)).get(key);
+            const handoff = input.handoffProviderThread;
+            const handoffThreads = new Map<ProviderThreadId, OrchestrationV2ProviderThread>();
+            if (handoff?.nativeThreadRef != null) handoffThreads.set(handoff.id, handoff);
             let detachedProviderThreads: ReadonlyArray<OrchestrationV2ProviderThread> = [];
             if (currentEntry?.supportsMultipleProviderThreads === true) {
               const projection = yield* Effect.option(
@@ -4251,6 +4254,18 @@ export const layerWithOptions = (
                     .map((thread) => [thread.id, thread] as const),
                 );
                 detachedProviderThreads = [...providerThreads.values()];
+                // Steering can rebind the projection to another account before detach releases
+                // the source writer; a same-instance restart keeps upstream's idle release.
+                for (const thread of projection.value.providerThreads) {
+                  if (providerThreads.has(thread.id) || handoffThreads.has(thread.id)) continue;
+                  const loaded = currentEntry.idleThreadUnloads.get(thread.id);
+                  if (
+                    loaded?.threadId === input.threadId &&
+                    loaded.providerThread.providerInstanceId !== thread.providerInstanceId
+                  ) {
+                    handoffThreads.set(thread.id, loaded.providerThread);
+                  }
+                }
                 const activeTurns = projection.value.providerTurns.filter(
                   (turn) => turn.status === "running" && providerThreads.has(turn.providerThreadId),
                 );
@@ -4279,17 +4294,17 @@ export const layerWithOptions = (
                 );
               }
             }
-            const handoff = input.handoffProviderThread;
             // Keep the source attached until it confirms release so a retry can still find it.
-            if (handoff?.nativeThreadRef != null) {
+            if (handoffThreads.size > 0) {
               yield* threadAttachment.withLock(
                 threadAttachmentKey(input),
                 Effect.gen(function* () {
                   const entry = (yield* Ref.get(sessions)).get(key);
                   if (!entry?.supportsMultipleProviderThreads) return;
                   const unloadThread = entry.exposedRuntime.unloadThread;
-                  if (unloadThread !== undefined) {
-                    yield* unloadThread({ providerThread: handoff, awaitClosed: true }).pipe(
+                  if (unloadThread === undefined) return;
+                  for (const providerThread of handoffThreads.values()) {
+                    yield* unloadThread({ providerThread, awaitClosed: true }).pipe(
                       Effect.timeout(UNLOAD_THREAD_TIMEOUT_MS),
                     );
                   }
@@ -4406,7 +4421,7 @@ export const layerWithOptions = (
                 providerThreads: detachedProviderThreads.filter(
                   (providerThread) => providerThread.id !== handoff?.id,
                 ),
-                keepWithPendingWork: handoff !== undefined,
+                keepWithPendingWork: handoff !== undefined || handoffThreads.size > 0,
               });
             }
             yield* scheduleIdleRelease(input.providerSessionId);
