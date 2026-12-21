@@ -185,6 +185,7 @@ export function backgroundPolicyTestLayer(
     snapshot: Effect.die(new Error("Unexpected call to BackgroundPolicy.snapshot")),
     shouldRunScopeWork: () => Effect.succeed(true),
     shouldRunOpportunisticWork: Effect.succeed(true),
+    shouldRunUnattendedWork: Effect.succeed(true),
     shouldRunHostWork: Effect.succeed(true),
     ...overrides,
   });

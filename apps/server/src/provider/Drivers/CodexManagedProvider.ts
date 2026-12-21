@@ -32,7 +32,10 @@ import {
   CodexProviderCapabilities,
 } from "../../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import {
-  checkCodexProviderStatus,
+  awaitInstanceCodexStatusProbe,
+  checkInstanceCodexProviderStatus,
+  makeCodexCredentialRefresh,
+  retainInstanceCodexAppServer,
   makePendingCodexProvider,
   probeCodexSkillsForCwd,
 } from "../CodexProvider.ts";
@@ -66,6 +69,9 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
   const path = yield* Path.Path;
   const host = yield* ProviderHost.ProviderHost;
   const providerScope = yield* Scope.Scope;
+  const retainAppServer = retainInstanceCodexAppServer(instanceId).pipe(
+    Effect.provideService(ProviderHost.ProviderHost, host),
+  );
   const runtime = yield* makeCodexManagedRuntime({
     instanceId,
     enabled,
@@ -219,12 +225,13 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     return yield* runtime.auth.controller.withAccess!(runtime.resolve).pipe(
       Effect.flatMap((effective) =>
         Effect.gen(function* () {
-          const draft = yield* checkCodexProviderStatus(
+          const draft = yield* checkInstanceCodexProviderStatus(
+            instanceId,
             effective.config,
-            undefined,
             effective.environment,
-            managedAuth,
+            { managedAuth },
           ).pipe(Effect.provideService(Scope.Scope, providerScope));
+          if (!draft) return undefined;
           const credentials = yield* runtime.auth.access;
           // Another server can replace the saved profile while the native probe runs.
           // Never send that account's token with the launch profile's catalog labels.
@@ -243,8 +250,9 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
           return { ...draft, models };
         }),
       ),
-      Effect.map((draft) =>
-        stamp({
+      Effect.map((draft) => {
+        if (!draft) return undefined;
+        return stamp({
           ...draft,
           auth: managedAuth,
           version: draft.version ?? executable.value.version,
@@ -269,8 +277,8 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
                 slashCommands: draft.slashCommands.filter((command) => command.name !== "feedback"),
               }
             : {}),
-        }),
-      ),
+        });
+      }),
       Effect.catch(() =>
         runtime.auth.read.pipe(
           Effect.orElseSucceed(() => Option.none()),
@@ -301,9 +309,10 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
         ),
       ),
       Effect.scoped,
-      Effect.flatMap(advise),
+      Effect.flatMap((draft) => (draft ? advise(draft) : Effect.succeed(undefined))),
     );
   }).pipe(
+    Effect.provideService(ProviderHost.ProviderHost, host),
     Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
     Effect.provideService(FileSystem.FileSystem, fileSystem),
     Effect.provideService(Path.Path, path),
@@ -315,6 +324,9 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     haveSettingsChanged: () => false,
     initialSnapshot: () => pending,
     checkProvider: check,
+    waitForPreviousCheck: awaitInstanceCodexStatusProbe(instanceId).pipe(
+      Effect.provideService(ProviderHost.ProviderHost, host),
+    ),
   }).pipe(
     Effect.mapError(
       (cause) =>
@@ -326,10 +338,14 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
         }),
     ),
   );
+  const refreshForCredentials = yield* makeCodexCredentialRefresh(
+    instanceId,
+    snapshot.refresh,
+  ).pipe(Effect.provideService(ProviderHost.ProviderHost, host));
   yield* runtime.auth.controller.subscribe("managed-codex-snapshot").pipe(
     Stream.filter((state) => ["idle", "succeeded", "failed", "cancelled"].includes(state.phase)),
     // Sign-out interrupts in-flight probes; keep listening for its subsequent idle refresh.
-    Stream.runForEach(() => snapshot.refresh.pipe(Effect.ignoreCause({ log: true }))),
+    Stream.runForEach(() => refreshForCredentials),
     Effect.forkScoped,
   );
   // An update lookup or a finished update changes what is offered or installed.
@@ -358,6 +374,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     create: ({ createCodexAdapter }) =>
       createCodexAdapter(input, {
         onUsageLimits: (update) => snapshot.applyUsageLimits(update),
+        retainAppServer,
         models,
         resolveRuntime: runtime.resolve,
       }),
@@ -421,14 +438,19 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
                   ),
                 ),
               onSuccess: (effective) =>
-                probeCodexSkillsForCwd({
-                  binaryPath: effective.config.binaryPath,
-                  homePath: effective.config.homePath,
-                  launchArgs: effective.config.launchArgs,
-                  cwd,
-                  environment: effective.environment,
-                }).pipe(
-                  Effect.zipWith(snapshot.getSnapshot, (skills, draft) => ({ ...draft, skills })),
+                retainAppServer.pipe(
+                  Effect.andThen(
+                    probeCodexSkillsForCwd({
+                      binaryPath: effective.config.binaryPath,
+                      homePath: effective.config.homePath,
+                      launchArgs: effective.config.launchArgs,
+                      cwd,
+                      environment: effective.environment,
+                    }),
+                  ),
+                  Effect.flatMap((skills) =>
+                    snapshot.getSnapshot.pipe(Effect.map((draft) => ({ ...draft, skills }))),
+                  ),
                 ),
             }),
             Effect.scoped,
