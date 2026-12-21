@@ -58,6 +58,7 @@ export const layer = Layer.effect(
       },
       shouldRunBackgroundWork: backgroundPolicy.shouldRunScopeWork,
       isBaseDirShared: Effect.sync(() => isOtherServerOnBaseDir(config.baseDir, config.stateDir)),
+      shouldRunUnattendedWork: backgroundPolicy.shouldRunUnattendedWork,
       ...Option.match(lifecycleEvents, {
         onNone: () => ({}),
         onSome: (events) => ({ awaitServerReady: events.awaitReady }),

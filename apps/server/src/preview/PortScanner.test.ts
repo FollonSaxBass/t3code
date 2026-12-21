@@ -35,6 +35,7 @@ const makeBackgroundPolicy = (shouldRunOpportunisticWork: Effect.Effect<boolean>
       snapshot: Effect.die("unused in PortScanner tests"),
       shouldRunScopeWork: () => shouldRunOpportunisticWork,
       shouldRunOpportunisticWork,
+      shouldRunUnattendedWork: shouldRunOpportunisticWork,
       shouldRunHostWork: shouldRunOpportunisticWork,
     }),
   );

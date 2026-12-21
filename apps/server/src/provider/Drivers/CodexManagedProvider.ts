@@ -32,10 +32,11 @@ import {
   enabledSkillNames,
 } from "../../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import {
-  type CodexAppServerProviderSnapshot,
-  checkCodexProviderStatus,
+  awaitInstanceCodexStatusProbe,
+  checkInstanceCodexProviderStatus,
+  makeCodexCredentialRefresh,
+  retainInstanceCodexAppServer,
   makePendingCodexProvider,
-  probeCodexAppServerProvider,
   probeCodexSkillsForCwd,
 } from "../CodexProvider.ts";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
@@ -68,6 +69,9 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
   const path = yield* Path.Path;
   const host = yield* ProviderHost.ProviderHost;
   const providerScope = yield* Scope.Scope;
+  const retainAppServer = retainInstanceCodexAppServer(instanceId).pipe(
+    Effect.provideService(ProviderHost.ProviderHost, host),
+  );
   const runtime = yield* makeCodexManagedRuntime({
     instanceId,
     enabled,
@@ -224,19 +228,18 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
         Effect.gen(function* () {
           yield* Deferred.succeed(sharedHomeReady, undefined);
           let configuredEffort: string | undefined;
-          const draft = yield* checkCodexProviderStatus(
+          const draft = yield* checkInstanceCodexProviderStatus(
+            instanceId,
             effective.config,
-            (probeInput) =>
-              probeCodexAppServerProvider(probeInput).pipe(
-                Effect.tap((probed: CodexAppServerProviderSnapshot) =>
-                  Effect.sync(() => {
-                    configuredEffort = probed.reasoningEffort;
-                  }),
-                ),
-              ),
             effective.environment,
-            managedAuth,
+            {
+              managedAuth,
+              onProbed: (probed) => {
+                configuredEffort = probed.reasoningEffort;
+              },
+            },
           ).pipe(Effect.provideService(Scope.Scope, providerScope));
+          if (!draft) return undefined;
           const credentials = yield* runtime.auth.access;
           // Another server can replace the saved profile while the native probe runs.
           // Never send that account's token with the launch profile's catalog labels.
@@ -257,8 +260,9 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
           return { ...draft, models };
         }),
       ),
-      Effect.map((draft) =>
-        stamp({
+      Effect.map((draft) => {
+        if (!draft) return undefined;
+        return stamp({
           ...draft,
           auth: managedAuth,
           version: draft.version ?? executable.value.version,
@@ -283,8 +287,8 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
                 slashCommands: draft.slashCommands.filter((command) => command.name !== "feedback"),
               }
             : {}),
-        }),
-      ),
+        });
+      }),
       Effect.catch((error) =>
         runtime.auth.read.pipe(
           Effect.orElseSucceed(() => Option.none()),
@@ -320,9 +324,10 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
         ),
       ),
       Effect.scoped,
-      Effect.flatMap(advise),
+      Effect.flatMap((draft) => (draft ? advise(draft) : Effect.undefined)),
     );
   }).pipe(
+    Effect.provideService(ProviderHost.ProviderHost, host),
     Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
     Effect.provideService(FileSystem.FileSystem, fileSystem),
     Effect.provideService(Path.Path, path),
@@ -334,6 +339,9 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     haveSettingsChanged: () => false,
     initialSnapshot: () => pending,
     checkProvider: check,
+    waitForPreviousCheck: awaitInstanceCodexStatusProbe(instanceId).pipe(
+      Effect.provideService(ProviderHost.ProviderHost, host),
+    ),
   }).pipe(
     Effect.mapError(
       (cause) =>
@@ -345,10 +353,14 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
         }),
     ),
   );
+  const refreshForCredentials = yield* makeCodexCredentialRefresh(
+    instanceId,
+    snapshot.refresh,
+  ).pipe(Effect.provideService(ProviderHost.ProviderHost, host));
   yield* runtime.auth.controller.subscribe("managed-codex-snapshot").pipe(
     Stream.filter((state) => ["idle", "succeeded", "failed", "cancelled"].includes(state.phase)),
     // Sign-out interrupts in-flight probes; keep listening for its subsequent idle refresh.
-    Stream.runForEach(() => snapshot.refresh.pipe(Effect.ignoreCause({ log: true }))),
+    Stream.runForEach(() => refreshForCredentials),
     Effect.forkScoped,
   );
   // The first signed-in check creates the shared home; each later check links a new shared config.
@@ -356,7 +368,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     Effect.andThen(
       codexSharedConfigChanges(runtime.homeLayout).pipe(
         Stream.debounce(Duration.millis(250)),
-        Stream.runForEach(() => snapshot.refresh.pipe(Effect.ignoreCause({ log: true }))),
+        Stream.runForEach(() => refreshForCredentials),
       ),
     ),
     Effect.forkScoped,
@@ -389,6 +401,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     create: ({ createCodexAdapter }) =>
       createCodexAdapter(input, {
         onUsageLimits: (update) => snapshot.applyUsageLimits(update),
+        retainAppServer,
         models,
         resolveRuntime: runtime.resolve,
         skillNamesByCwd,
@@ -453,17 +466,22 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
                   ),
                 ),
               onSuccess: (effective) =>
-                probeCodexSkillsForCwd({
-                  binaryPath: effective.config.binaryPath,
-                  homePath: effective.config.homePath,
-                  launchArgs: effective.config.launchArgs,
-                  cwd,
-                  environment: effective.environment,
-                }).pipe(
+                retainAppServer.pipe(
+                  Effect.andThen(
+                    probeCodexSkillsForCwd({
+                      binaryPath: effective.config.binaryPath,
+                      homePath: effective.config.homePath,
+                      launchArgs: effective.config.launchArgs,
+                      cwd,
+                      environment: effective.environment,
+                    }),
+                  ),
                   Effect.tap((skills) =>
                     Effect.sync(() => skillNamesByCwd.set(cwd, enabledSkillNames(skills))),
                   ),
-                  Effect.zipWith(snapshot.getSnapshot, (skills, draft) => ({ ...draft, skills })),
+                  Effect.flatMap((skills) =>
+                    snapshot.getSnapshot.pipe(Effect.map((draft) => ({ ...draft, skills }))),
+                  ),
                 ),
             }),
             Effect.scoped,

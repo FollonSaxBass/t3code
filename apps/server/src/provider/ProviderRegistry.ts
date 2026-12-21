@@ -693,6 +693,7 @@ export const layer = Layer.effect(
       new Map(),
     );
     const syncSemaphore = yield* Semaphore.make(1);
+    const replacingSeenRef = yield* Ref.make<ReadonlySet<ProviderInstanceId>>(new Set());
 
     // The row each instance's cache file should end up with, set in commit order.
     const latestToPersist = new Map<ProviderInstanceId, ServerProvider>();
@@ -836,7 +837,7 @@ export const layer = Layer.effect(
       }
 
       return providers;
-    });
+    }, Effect.uninterruptible); // An identical snapshot can skip persistence as soon as it is in memory.
 
     const compatibilityRefreshRunning = yield* Ref.make(false);
     // Reclassify the current model after fetch; republishing the old probe could overwrite newer health results.
@@ -899,18 +900,31 @@ export const layer = Layer.effect(
         .getInstance(instance.instanceId)
         .pipe(Effect.map((current) => current === instance));
 
+    const awaitingCodexCheck = (instance: ProviderInstance) =>
+      instance.driverKind === "codex"
+        ? (instance.snapshot.isAwaitingFirstCheck ?? Effect.succeed(false))
+        : Effect.succeed(false);
+
     const refreshOneSource = Effect.fn("refreshOneSource")(function* (instance: ProviderInstance) {
       const providerSource = buildSnapshotSource(instance);
       // Enrichment can publish a newer snapshot before refresh returns its pre-enrichment probe.
       const probe = yield* providerSource.refresh.pipe(
-        Effect.andThen(readInstanceSnapshot(instance)),
+        Effect.andThen(
+          awaitingCodexCheck(instance).pipe(
+            Effect.flatMap((awaiting) =>
+              awaiting ? Effect.undefined : readInstanceSnapshot(instance),
+            ),
+          ),
+        ),
         Effect.exit,
       );
       // Settings can replace or remove the instance mid-probe; its late result or failure is stale.
       if (!(yield* isCurrentInstance(instance))) {
         return yield* Ref.get(providersRef);
       }
-      const { provider, source } = yield* probe;
+      const read = yield* probe;
+      if (read === undefined) return yield* Ref.get(providersRef);
+      const { provider, source } = read;
       return yield* correlateSnapshotWithSource(providerSource, provider).pipe(
         Effect.flatMap((next) => syncProvider(next, source)),
       );
@@ -1221,6 +1235,9 @@ export const layer = Layer.effect(
       Effect.gen(function* () {
         const instances = yield* instanceRegistry.listInstances;
         const unavailableProviders = yield* instanceRegistry.listUnavailable;
+        const replacing = yield* (
+          instanceRegistry.listReplacing ?? Effect.succeed(new Set<ProviderInstanceId>())
+        );
         const nextByInstance = new Map<ProviderInstanceId, ProviderInstance>(
           instances.map((instance) => [instance.instanceId, instance] as const),
         );
@@ -1228,7 +1245,13 @@ export const layer = Layer.effect(
         for (const provider of unavailableProviders) {
           knownInstanceIds.add(snapshotInstanceKey(provider));
         }
+        // A row whose instance is mid-replacement stays until the replacement reports.
+        for (const instanceId of replacing) knownInstanceIds.add(instanceId);
         const previousSubs = yield* Ref.get(liveSubsRef);
+        const replacedEarlier = yield* Ref.getAndSet(
+          replacingSeenRef,
+          new Set([...replacing].filter((instanceId) => !nextByInstance.has(instanceId))),
+        );
 
         const carriedOver = new Map<ProviderInstanceId, ProviderInstance>();
         for (const [instanceId, previousInstance] of previousSubs) {
@@ -1249,7 +1272,9 @@ export const layer = Layer.effect(
         const rebuiltInstanceIds = new Set(
           newlyAdded
             .map(([instanceId]) => instanceId)
-            .filter((instanceId) => previousSubs.has(instanceId)),
+            .filter(
+              (instanceId) => previousSubs.has(instanceId) || replacedEarlier.has(instanceId),
+            ),
         );
         if (rebuiltInstanceIds.size > 0) {
           const [previousProviders, providers] = yield* Ref.modify(
@@ -1300,6 +1325,7 @@ export const layer = Layer.effect(
           yield* Stream.runForEach(Stream.fromQueue(updates), (update) =>
             Effect.gen(function* () {
               if (!(yield* isCurrentInstance(instance))) return;
+              if (yield* awaitingCodexCheck(instance)) return;
               yield* correlateSnapshotWithSource(source, update.provider).pipe(
                 Effect.flatMap((next) => syncProvider(next, update.source)),
               );
@@ -1317,14 +1343,15 @@ export const layer = Layer.effect(
           newlyAdded,
           ([, instance]) =>
             Effect.gen(function* () {
-              const { provider, source } = yield* readInstanceSnapshot(instance);
               // The cached status stays until this instance's first check publishes a result.
               if (
-                awaitingFirstCheck.has(instance) &&
-                (yield* instance.snapshot.isAwaitingFirstCheck ?? Effect.succeed(false))
+                (yield* awaitingCodexCheck(instance)) ||
+                (awaitingFirstCheck.has(instance) &&
+                  (yield* instance.snapshot.isAwaitingFirstCheck ?? Effect.succeed(false)))
               ) {
                 return yield* refreshCompatibility;
               }
+              const { provider, source } = yield* readInstanceSnapshot(instance);
               yield* correlateSnapshotWithSource(buildSnapshotSource(instance), provider).pipe(
                 Effect.flatMap((next) => syncProvider(next, source)),
               );

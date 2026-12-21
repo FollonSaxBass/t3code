@@ -80,6 +80,8 @@ export const hydrateCachedProvider = (input: {
 
   const { message: _fallbackMessage, ...fallbackWithoutMessage } = input.fallbackProvider;
   const models = mergeProviderModels(input.fallbackProvider.models, input.cachedProvider.models);
+  const awaitingRefusalVerification =
+    input.cachedProvider.driver === "codex" && input.cachedProvider.codexLoginRefusal !== undefined;
   const hydratedProvider: ServerProvider = {
     ...fallbackWithoutMessage,
     models: input.fallbackProvider.auth.subscriptionSharing
@@ -90,7 +92,7 @@ export const hydrateCachedProvider = (input: {
     installed: input.cachedProvider.installed,
     version: input.cachedProvider.version,
     status: input.cachedProvider.status,
-    auth: input.cachedProvider.auth,
+    auth: awaitingRefusalVerification ? { status: "unknown" } : input.cachedProvider.auth,
     checkedAt: input.cachedProvider.checkedAt,
     slashCommands: input.cachedProvider.slashCommands,
     skills: input.cachedProvider.skills,
@@ -99,7 +101,7 @@ export const hydrateCachedProvider = (input: {
     modelsIncomplete: true,
   };
 
-  return input.cachedProvider.message
+  return !awaitingRefusalVerification && input.cachedProvider.message
     ? { ...hydratedProvider, message: input.cachedProvider.message }
     : hydratedProvider;
 };

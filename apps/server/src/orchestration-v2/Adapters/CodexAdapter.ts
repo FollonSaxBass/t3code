@@ -2619,6 +2619,7 @@ export const createCodexAdapter = Effect.fn("CodexAdapter.createCodexAdapter")(f
     | "compatibility"
     | "models"
     | "skillNamesByCwd"
+    | "retainAppServer"
   > = {},
 ) {
   const clientFactory = yield* CodexAppServerClientFactory;
@@ -2685,6 +2686,7 @@ export interface CodexAdapterOptions {
   readonly clientFactory: CodexAppServerClientFactoryShape;
   readonly onUsageLimits?: ManagedServerProvider["applyUsageLimits"];
   readonly usageLogin?: () => { readonly account: string };
+  readonly retainAppServer?: Effect.Effect<void, never, Scope.Scope>;
   /** The provider's published models, read per turn for catalog defaults. */
   readonly models?: Effect.Effect<ReadonlyArray<ServerProviderModel>>;
   /** Enabled skills per workspace, shared with the driver's scan for the composer. */
@@ -2787,6 +2789,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             return Deferred.succeed(closed, undefined);
           }),
         );
+        if (adapterOptions.retainAppServer) yield* adapterOptions.retainAppServer;
         const client = yield* clientFactory.open({
           instanceId: adapterOptions.instanceId,
           threadId: input.threadId,
