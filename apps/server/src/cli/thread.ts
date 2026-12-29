@@ -1126,6 +1126,12 @@ const threadListCommand = Command.make("list", {
     Flag.withDescription("Project id or a path inside the project. Defaults to this directory."),
     Flag.withDefault("."),
   ),
+  allProjects: Flag.Boolean("all-projects").pipe(
+    Flag.withDescription(
+      "List unsettled root threads across all projects, including snoozed threads.",
+    ),
+    Flag.withDefault(false),
+  ),
   json: jsonFlag,
 }).pipe(
   Command.withDescription("List a project's threads, newest first."),
@@ -1133,21 +1139,30 @@ const threadListCommand = Command.make("list", {
     withThreadTools(
       flags,
       Effect.fn("cli.thread.list")(function* (tools) {
-        const project = yield* resolveProject(tools, flags.project);
+        if (flags.allProjects && flags.project !== ".") {
+          return yield* new ThreadUsageError({
+            detail: "--all-projects cannot be combined with --project.",
+          });
+        }
+        const scope = flags.allProjects
+          ? { allProjects: true, settled: false, includeSubagents: false }
+          : {
+              projectId: (yield* resolveProject(tools, flags.project)).id,
+              includeSubagents: true,
+            };
         const threads: Array<OrchestratorMcpThreadListRow> = [];
         const listPage = (cursor: number, excludeLocalSubagents: boolean) =>
           tools.call(
             "t3_thread_list",
             {
-              projectId: project.id,
-              includeSubagents: true,
+              ...scope,
               ...(excludeLocalSubagents ? { excludeLocalSubagents } : {}),
               limit: 100,
               cursor,
             },
             OrchestratorMcpThreadListResult,
           );
-        let excludeLocalSubagents = true;
+        let excludeLocalSubagents = !flags.allProjects;
         let cursor: number | null = 0;
         while (cursor !== null) {
           const pageCursor: number = cursor;
