@@ -219,6 +219,12 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
         "Absolute path of an existing clean Git checkout root for the child: inside this project's folder, one of its worktrees, or a configured root. Not with `isolation:'worktree'`.",
     }),
   ),
+  ignoreUsageLimit: Schema.optional(
+    Schema.Boolean.annotate({
+      description:
+        "Start even if the account is used up. The child then waits for the reset or stops at the limit.",
+    }),
+  ),
   mode: Schema.optional(
     Schema.Literals(["async", "wait"]).annotate({
       description:
@@ -916,6 +922,23 @@ export const OrchestratorMcpProviderCapability = Schema.Struct({
   /** Models left out of `models`: unlisted visible models, or matches past the cap with `search`. */
   omittedModels: Schema.optional(NonNegativeInt),
   runtimeModes: Schema.optional(Schema.Array(RuntimeMode)),
+  usage: Schema.optional(
+    Schema.Struct({
+      checkedAt: IsoDateTime,
+      windows: Schema.Array(
+        Schema.Struct({
+          label: Schema.String,
+          leftPercent: NonNegativeInt,
+          resetsAt: Schema.optional(IsoDateTime),
+          /** Set when the account keeps working past the limit. */
+          overageAllowed: Schema.optional(Schema.Literal(true)),
+        }),
+      ),
+    }).annotate({
+      description:
+        "Subscription usage left. 0 means used up until `resetsAt`, unless `overageAllowed`.",
+    }),
+  ),
   canRunChildTask: Schema.Boolean,
   canRunCrossProviderChildTask: Schema.Boolean,
   constraints: Schema.Array(Schema.String),

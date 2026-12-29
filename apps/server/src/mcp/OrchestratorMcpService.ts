@@ -118,6 +118,7 @@ import {
   normalizeThreadPullRequestKey,
   visibleThreadPullRequests,
 } from "../sourceControl/threadPullRequests.ts";
+import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
@@ -170,6 +171,7 @@ import { firstLineTitle } from "./firstLineTitle.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { resolveDelegateCheckout } from "./delegateCheckout.ts";
+import { usageLeft, usedUpAccountMessage, usedUpWindow } from "./usageLeft.ts";
 import { isSnoozed } from "../orchestration-v2/ThreadSettlementService.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -2352,6 +2354,64 @@ const make = Effect.gen(function* () {
     );
   };
 
+  // A reading can predate a refill, so an account is read again before it is refused.
+  // A batch of delegations shares one read; a slow one leaves the last reading.
+  const usageRechecks = yield* Cache.makeWith(
+    (instanceId: ServerProvider["instanceId"]) =>
+      providerRegistry
+        .refreshUsageLimits(instanceId, { fresh: true })
+        .pipe(Effect.timeoutOption("20 seconds"), Effect.asVoid),
+    { capacity: 64, timeToLive: (exit) => (Exit.isSuccess(exit) ? "1 minute" : Duration.zero) },
+  );
+
+  const providerInstances = yield* Effect.serviceOption(
+    ProviderInstanceRegistry.ProviderInstanceRegistry,
+  );
+
+  /**
+   * A folder can carry its own login, whose allowance is not the account's. A new worktree does not
+   * exist yet, so its parent's folder stands in for it.
+   */
+  const hasOwnLogin = Effect.fn("OrchestratorMcpService.hasOwnLogin")(function* (
+    instanceId: ServerProvider["instanceId"],
+    cwd: string | undefined,
+  ) {
+    if (cwd === undefined || Option.isNone(providerInstances)) return false;
+    const instance = yield* providerInstances.value.getInstance(instanceId);
+    return (yield* instance?.usageLimitKeyForCwd?.(cwd) ?? Effect.undefined) !== undefined;
+  });
+
+  /** A child on a used-up account would wait for the reset without its parent knowing. */
+  const refuseUsedUpAccount = Effect.fn("OrchestratorMcpService.refuseUsedUpAccount")(function* (
+    projectId: ProjectId,
+    { instanceId, model }: ModelSelection,
+    cwd: string | undefined,
+  ) {
+    const readTarget = Effect.gen(function* () {
+      const providers = yield* loadProviders;
+      const now = yield* Clock.currentTimeMillis;
+      const target = providers.find((provider) => provider.instanceId === instanceId);
+      return { providers, now, target, window: usedUpWindow(target, now, model) };
+    });
+    if ((yield* readTarget).window === undefined || (yield* hasOwnLogin(instanceId, cwd))) return;
+    yield* Cache.get(usageRechecks, instanceId);
+    const { providers, now, target, window } = yield* readTarget;
+    if (target === undefined || window === undefined) return;
+    const capable = yield* loadOrchestrationCapableInstanceIds();
+    const available = yield* Effect.filter(providers, (provider) =>
+      providerConstraints(provider, capable.has(provider.instanceId)).length > 0
+        ? Effect.succeed(false)
+        : threadManagement.isProviderInstanceEnabledForProject({
+            projectId,
+            instanceId: provider.instanceId,
+          }),
+    );
+    return yield* failure(
+      "provider_unavailable",
+      usedUpAccountMessage({ target, model, window, providers: available, now }),
+    );
+  });
+
   /**
    * The user's top starred model on this instance, else their top visible model. With every model
    * hidden it falls back to the provider's first model, as before, rather than refusing the call.
@@ -3732,6 +3792,7 @@ const make = Effect.gen(function* () {
       const searchTerms = foldSearchText(input.search ?? "")
         .split(/\s+/)
         .filter(Boolean);
+      const now = yield* Clock.currentTimeMillis;
       return {
         parentThreadId: parent?.thread.id ?? null,
         inheritedProviderInstanceId: inherited?.instanceId ?? null,
@@ -3767,6 +3828,7 @@ const make = Effect.gen(function* () {
               (inherited?.instanceId === provider.instanceId && inherited.model === model.slug) ||
               isFavorite(model),
           });
+          const usage = constraints.length === 0 ? usageLeft(provider, now) : undefined;
           return {
             providerInstanceId: provider.instanceId,
             driverKind: provider.driver,
@@ -3804,6 +3866,7 @@ const make = Effect.gen(function* () {
             provider.supportedRuntimeModes.length === 0
               ? {}
               : { runtimeModes: [...provider.supportedRuntimeModes] }),
+            ...(usage === undefined ? {} : { usage }),
             canRunChildTask: constraints.length === 0,
             canRunCrossProviderChildTask: constraints.length === 0,
             constraints: [...constraints],
@@ -3907,6 +3970,14 @@ const make = Effect.gen(function* () {
           ),
         };
       }
+      if (!isRetryOfAcceptedDelegation && input.ignoreUsageLimit !== true)
+        yield* refuseUsedUpAccount(
+          home.projectId,
+          target.modelSelection,
+          workspaceStrategy?.type === "existing_worktree"
+            ? workspaceStrategy.worktreePath
+            : (otherProject?.workspaceRoot ?? (yield* parentWorkspaceCwd(parent))),
+        );
       const childRepositories = Effect.fn("OrchestratorMcpService.childRepositories")(function* () {
         const repositories = yield* threadLaunch
           .childWorktreeRepositories({
