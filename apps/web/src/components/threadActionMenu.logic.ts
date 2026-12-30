@@ -8,6 +8,7 @@ import { mSource, msg } from "gt-react";
 import type { MessageResolver } from "../i18n/messages";
 
 export type ThreadActionMenuId =
+  | "branches"
   | "find"
   | "popout"
   | "new-thread-on-branch"
@@ -180,6 +181,7 @@ export type SidebarThreadMenuState = Omit<
  */
 export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean {
   return ![
+    "branches",
     "find",
     "organize",
     "hand-off",
@@ -563,6 +565,7 @@ export function buildSidebarThreadMenuItems(
       ...captainMenuItems(state, resolve).map(({ icon: _icon, ...item }) => item),
     ],
     [
+      { id: "branches", label: resolve(msg("Show branches")) },
       ...(state.branch ? [newThreadOnBranchItem(state.branch, resolve)] : []),
       ...(state.canPopout
         ? [

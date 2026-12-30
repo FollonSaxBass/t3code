@@ -4848,6 +4848,7 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   searchThreadStream: "orchestration.searchThreadStream",
   getArchivedShellSnapshot: "orchestration.getArchivedShellSnapshot",
   getThreadFamily: "orchestration.getThreadFamily",
+  getThreadBranches: "orchestration.getThreadBranches",
   getThreadTitles: "orchestration.getThreadTitles",
   getThreadLinkMetadata: "orchestration.getThreadLinkMetadata",
   getWorktreeThreadIds: "orchestration.getWorktreeThreadIds",
@@ -5044,6 +5045,23 @@ export const OrchestrationV2SubscribeShellInput = Schema.Struct({
   acceptShellDeltas: Schema.optionalKey(Schema.Boolean),
 });
 export type OrchestrationV2SubscribeShellInput = typeof OrchestrationV2SubscribeShellInput.Type;
+
+export const ThreadBranch = Schema.Struct({
+  id: ThreadId,
+  parent: Schema.NullOr(ThreadId),
+  title: Schema.String,
+  created: Schema.String,
+  updated: Schema.String,
+  model: Schema.String,
+  settled: Schema.Boolean,
+  agents: Schema.Array(
+    Schema.Struct({ id: ThreadId, title: Schema.String, created: Schema.String }),
+  ),
+  pulls: Schema.Array(
+    Schema.Struct({ url: Schema.String, repository: Schema.String, number: Schema.Number }),
+  ),
+});
+export type ThreadBranch = typeof ThreadBranch.Type;
 
 export const OrchestrationV2GetThreadFamilyInput = Schema.Struct({
   threadId: ThreadId,
@@ -5718,6 +5736,15 @@ export const OrchestrationV2RpcSchemas = {
   getThreadFamily: {
     input: OrchestrationV2GetThreadFamilyInput,
     output: OrchestrationV2ThreadFamily,
+  },
+  getThreadBranches: {
+    input: Schema.Struct({ threadId: ThreadId }),
+    output: Schema.Struct({
+      rows: Schema.Array(ThreadBranch),
+      messages: Schema.Array(
+        Schema.Struct({ sender: ThreadId, receiver: ThreadId, total: Schema.Number }),
+      ),
+    }),
   },
   getThreadTitles: {
     input: OrchestrationV2GetThreadTitlesInput,
