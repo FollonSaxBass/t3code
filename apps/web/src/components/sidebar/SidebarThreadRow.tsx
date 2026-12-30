@@ -2112,6 +2112,9 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     return (
       <li
         data-thread-item={threadKey}
+        data-thread-group-color={
+          thread.group?.icon && "color" in thread.group.icon ? thread.group.icon.color : undefined
+        }
         data-sidebar-section={props.section}
         {...sortableRootProps}
         {...(fileDropHandlers ?? {})}
