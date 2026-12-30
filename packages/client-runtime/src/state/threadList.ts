@@ -305,13 +305,11 @@ export function partitionThreadList<T extends PartitionableThread>(
       snoozed: isSnoozed,
       settled: isSettled,
       pinned: isPinned,
-      // A group stays in place while its members work, so its threads never wait in Working.
       working:
         !isSnoozed &&
         !isSettled &&
         !isPinned &&
         workingShelfEnabled &&
-        !thread.group &&
         // A captain is always at work, and its row is where the user finds everything it runs.
         !thread.captain &&
         checkWorking(thread),
@@ -320,6 +318,10 @@ export function partitionThreadList<T extends PartitionableThread>(
   }
 
   placePinnedGroups(pinned, active);
+  placePinnedGroups(pinned, working);
+  // Active sorts the members in Working too and then leaves them out, so their group keeps its place.
+  const away = new Set(working.filter((thread) => thread.group));
+  active.push(...away);
   const pinnedThreads = adjacentGroupMembers(
     input.sortSections?.pinned(pinned) ?? sortPinnedThreadsByOrderKey(pinned),
   );
@@ -333,7 +335,9 @@ export function partitionThreadList<T extends PartitionableThread>(
               sortActiveThreadsByOrderKey(active, undefined, visibleThreads)),
         true,
       );
-  const activeThreads = captainsFirst(sortedActiveThreads, !input.sortActiveBySend);
+  const activeThreads = captainsFirst(sortedActiveThreads, !input.sortActiveBySend).filter(
+    (thread) => !away.has(thread),
+  );
   const workingThreads = adjacentGroupMembers(sortWorkingThreadsBySend(working), true);
   const snoozedByWake = sortSnoozedThreads(snoozed);
   const snoozedThreads = adjacentGroupMembers(snoozedByWake, true);

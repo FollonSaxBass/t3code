@@ -247,6 +247,9 @@ import {
   resolveSidebarDropTarget,
   resolveSidebarDropVerb,
   resolveSidebarReorderableThreadKeys,
+  dropFromGroup,
+  splitGroupBounds,
+  splitGroupOrder,
   resolveThreadLastVisitedAt,
   shouldCreateNewThreadInCurrentProject,
   resolveScopedNewThreadProjectRef,
@@ -492,11 +495,13 @@ interface SidebarThreadPartitionInput {
 
 const EMPTY_ORDER_KEYS: ReadonlyMap<string, string | null> = new Map();
 const EMPTY_REORDERABLE_KEYS: ReadonlySet<string> = new Set();
+const EMPTY_SPLIT_GROUPS: ReadonlyMap<string, readonly string[]> = new Map();
 
 function deriveSidebarReorderKeys(input: {
   readonly enabled: boolean;
   readonly threads: readonly EnvironmentThreadShell[];
   readonly activeThreads: readonly EnvironmentThreadShell[];
+  readonly workingThreads: readonly EnvironmentThreadShell[];
   readonly visibleThreads: readonly EnvironmentThreadShell[];
   readonly workingShelfEnabled: boolean;
   readonly inboxReturnAt: (thread: EnvironmentThreadShell) => number | undefined;
@@ -509,8 +514,11 @@ function deriveSidebarReorderKeys(input: {
       pinnedKeysById: EMPTY_ORDER_KEYS,
       activeKeysById: EMPTY_ORDER_KEYS,
       reorderableKeys: EMPTY_REORDERABLE_KEYS,
+      splitGroups: EMPTY_SPLIT_GROUPS,
+      orderedByKey: input.threadByKey,
     };
   }
+  const groupedWorking = input.workingThreads.filter((thread) => thread.group);
   const pinnedKeysById = new Map(
     input.threads.map((thread) => [threadShellKey(thread), thread.pinOrderKey ?? null] as const),
   );
@@ -518,20 +526,29 @@ function deriveSidebarReorderKeys(input: {
     input.threads.map((thread) => [threadShellKey(thread), thread.activeOrderKey ?? null] as const),
   );
   for (const [thread, key] of activeSortKeys(
-    input.activeThreads,
+    [...input.activeThreads, ...groupedWorking],
     input.workingShelfEnabled ? inboxActiveOrder(input.inboxReturnAt) : undefined,
     input.visibleThreads,
   )) {
     activeKeysById.set(threadShellKey(thread), key);
   }
+  // A collapsed Working section leaves its threads out of the rows.
+  const orderedByKey =
+    groupedWorking.length === 0
+      ? input.threadByKey
+      : new Map([
+          ...input.threadByKey,
+          ...groupedWorking.map((thread) => [threadShellKey(thread), thread] as const),
+        ]);
   const reorderableKeys = new Set<string>();
   for (const key of input.draggableThreadKeys) {
-    const thread = input.threadByKey.get(key);
+    const thread = orderedByKey.get(key);
     if (thread && input.operableEnvironments.has(thread.environmentId)) {
       reorderableKeys.add(key);
     }
   }
-  return { pinnedKeysById, activeKeysById, reorderableKeys };
+  const splitGroups = splitGroupOrder(input.activeThreads, groupedWorking, activeKeysById);
+  return { pinnedKeysById, activeKeysById, reorderableKeys, splitGroups, orderedByKey };
 }
 
 function scrollSidebarToTop(content: HTMLElement | null) {
@@ -850,10 +867,7 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
                 ? "pinned"
                 : optimisticDrop.section === "settled"
                   ? "settled"
-                  : workingShelfEnabled &&
-                      !grouped.group &&
-                      !grouped.captain &&
-                      isThreadWorking(projected)
+                  : workingShelfEnabled && !grouped.captain && isThreadWorking(projected)
                     ? "working"
                     : "active";
             return {
@@ -950,28 +964,28 @@ function isOptimisticDropReleased(input: {
   if (canonicalSection !== optimisticDrop.section) return false;
   if (optimisticDrop.clearsSnooze && thread.snoozedUntil != null) return false;
   const destinationKeys = optimisticDrop.section === "pinned" ? pinnedKeys : activeKeys;
-  const canonicalDestination = destinationKeys.flatMap((key) => {
-    const canonical = canonicalByKey.get(key);
-    return canonical === undefined ? [] : [canonical];
-  });
+  // A group's move also writes its threads in Working, which the destination does not list.
+  const orderedKeys = new Set([...destinationKeys, ...optimisticDrop.assignedKeys.keys()]);
   const keyByThread = new Map(
-    canonicalDestination.map((thread) => [
-      scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
-      (optimisticDrop.section === "pinned" ? thread.pinOrderKey : thread.activeOrderKey) ?? null,
-    ]),
+    [...orderedKeys].flatMap((key) => {
+      const row = canonicalByKey.get(key);
+      if (row === undefined || row.archivedAt !== null) return [];
+      const orderKey = optimisticDrop.section === "pinned" ? row.pinOrderKey : row.activeOrderKey;
+      return [[key, orderKey ?? null] as const];
+    }),
   );
   const heldOrder = optimisticDrop.order;
   const heldKeys = new Set(heldOrder);
   const membershipChanged =
     destinationKeys.length !== heldOrder.length ||
     destinationKeys.some((key) => !heldKeys.has(key));
-  const foreignKeyLanded = destinationKeys.some((threadKey) => {
-    const currentKey = keyByThread.get(threadKey) ?? null;
+  const foreignKeyLanded = [...keyByThread].some(([threadKey, currentKey]) => {
     if (currentKey === (optimisticDrop.keysAtDrop.get(threadKey) ?? null)) return false;
     return currentKey !== optimisticDrop.assignedKeys.get(threadKey);
   });
   const allAssignmentsLanded = [...optimisticDrop.assignedKeys].every(
-    ([threadKey, orderKey]) => keyByThread.get(threadKey) === orderKey,
+    ([threadKey, orderKey]) =>
+      !keyByThread.has(threadKey) || keyByThread.get(threadKey) === orderKey,
   );
   return membershipChanged || foreignKeyLanded || allAssignmentsLanded;
 }
@@ -2872,28 +2886,35 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     connectedEnvironmentIds.map((environmentId) => ({ environmentId })),
     AuthOrchestrationOperateScope,
   );
-  const { pinnedKeysById, activeKeysById, reorderableKeys } = deriveSidebarReorderKeys({
-    enabled: dragState !== null,
-    threads: listedThreads,
-    activeThreads,
-    visibleThreads,
-    workingShelfEnabled,
-    inboxReturnAt,
-    draggableThreadKeys,
-    threadByKey,
-    operableEnvironments,
-  });
+  const { pinnedKeysById, activeKeysById, reorderableKeys, splitGroups, orderedByKey } =
+    deriveSidebarReorderKeys({
+      enabled: dragState !== null,
+      threads: listedThreads,
+      activeThreads,
+      workingThreads,
+      visibleThreads,
+      workingShelfEnabled,
+      inboxReturnAt,
+      draggableThreadKeys,
+      threadByKey,
+      operableEnvironments,
+    });
   const draggedKey = dragState?.activeKey;
   const dragActivationY = dragState?.activationY;
   // What dropping the dragged row on `overId` does. Null when the drop changes nothing.
   const planDrop = (activeKey: string, overId: string) => {
-    const target = resolveSidebarDropTarget(sidebarListItems, activeKey, overId);
+    let target = resolveSidebarDropTarget(sidebarListItems, activeKey, overId);
     if (target === null) return null;
     const outline = groupOutlines.get(activeKey);
     const listed = outline?.section ?? sectionByThreadKey.get(activeKey);
     // Between folders, only a drag within Pinned changes the list.
     if (projectFolders !== null && (listed !== "pinned" || target.section !== "pinned"))
       return null;
+    if (target.bounds && target.section === "active" && splitGroups.size) {
+      const groupOf = (key: string) => orderedByKey.get(key)?.group?.id;
+      const bounds = splitGroupBounds(target.bounds, target.group, splitGroups, groupOf);
+      target = { ...target, bounds };
+    }
     if (outline) {
       const pinned = target.section === "pinned";
       const order = pinned ? target.pinnedOrder : target.activeOrder;
@@ -2901,8 +2922,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       if (order.every((key, index) => key === current[index])) return null;
       // Unpinned members of a pinned group follow its pinned members and hold no place of their own.
       const members = outline.members.filter((member) => !pinned || member.pinnedAt != null);
+      const split = pinned ? undefined : splitGroups.get(outline.group.id);
       const assignments = planSidebarGroupMove({
-        members: members.map(threadShellKey),
+        members: split ?? members.map(threadShellKey),
         target,
         keysById: pinned ? pinnedKeysById : activeKeysById,
         reorderableKeys,
@@ -2928,6 +2950,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     }
     const thread = threadByKey.get(activeKey);
     if (thread === undefined || listed === undefined) return null;
+    if (thread.group && listed === target.section) {
+      const groupId = thread.group.id;
+      const members = listed === "active" ? splitGroups.get(groupId) : undefined;
+      if (members) target = dropFromGroup(target, activeKey, groupId, members);
+    }
     // An unpinned member of a pinned group lists under Pinned. A drop there pins it.
     const source = listed === "pinned" && thread.pinnedAt == null ? "active" : listed;
     const plan = planSidebarThreadDrop({
@@ -3005,7 +3032,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     if (
       !checkThreadOperations(
         [activeKey, ...assignments.map(({ id }) => id)].flatMap((key) => {
-          const thread = threadByKey.get(key);
+          const thread = orderedByKey.get(key);
           return thread ? [thread] : [];
         }),
         undefined,
@@ -3033,7 +3060,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       // Stored keys, not sort keys: an unpinned row gaining its implied key is not a foreign write.
       keysAtDrop:
         target.section === "active"
-          ? new Map([...threadByKey].map(([key, thread]) => [key, thread.activeOrderKey ?? null]))
+          ? new Map([...orderedByKey].map(([key, thread]) => [key, thread.activeOrderKey ?? null]))
           : pinnedKeysById,
       assignedKeys: new Map(assignments.map(({ id, orderKey }) => [id, orderKey])),
       ...(group ? { group } : {}),
@@ -3105,7 +3132,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       const keyWrites =
         plan.kind === "pin" ? plan.extraAssignments : plan.kind === "none" ? [] : plan.assignments;
       for (const assignment of keyWrites) {
-        const thread = threadByKey.get(assignment.id);
+        const thread = orderedByKey.get(assignment.id);
         if (thread === undefined) continue;
         const ref = scopeThreadRef(thread.environmentId, thread.id);
         if (

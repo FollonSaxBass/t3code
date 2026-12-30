@@ -138,7 +138,7 @@ const startsCollapsed = (section: SidebarSection) => section === "snoozed" || se
 // pin/unpin and keeps existing saved entries working. Parked shelves keep section-scoped keys
 // so toggling there never collapses or expands the same group above the viewport.
 function collapseKey(section: SidebarSection, groupId: string) {
-  return startsCollapsed(section) ? `${section}:${groupId}` : groupId;
+  return section === "pinned" || section === "active" ? groupId : `${section}:${groupId}`;
 }
 
 // One outline for each group in each section. `toggled` holds collapse keys.

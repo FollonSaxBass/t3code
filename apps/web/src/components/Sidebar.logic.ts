@@ -567,6 +567,68 @@ function orderKeysWithin(
 }
 
 /**
+ * Groups in Active with threads in Working, which still hold the group's place. Maps a group to
+ * the keys of its `listed` and `working` threads, in order, so the first one holds the place.
+ */
+export function splitGroupOrder(
+  listed: readonly SidebarGroupMember[],
+  working: readonly SidebarGroupMember[],
+  keysById: ReadonlyMap<string, string | null | undefined>,
+): ReadonlyMap<string, readonly string[]> {
+  const split = new Set(working.flatMap(({ group }) => group?.id ?? []));
+  const groups = new Map<string, string[]>();
+  for (const { environmentId, id, group } of [...listed, ...working]) {
+    if (!group || !split.has(group.id)) continue;
+    const members = groups.get(group.id) ?? [];
+    members.push(scopedThreadKey(scopeThreadRef(environmentId, id)));
+    groups.set(group.id, members);
+  }
+  const keyOf = (id: string) => keysById.get(id) ?? "";
+  for (const members of groups.values()) {
+    members.sort((left, right) =>
+      keyOf(left) < keyOf(right) ? -1 : keyOf(left) > keyOf(right) ? 1 : 0,
+    );
+  }
+  return groups;
+}
+
+/** Bounds a drop beside another group by the thread that holds that group's place. */
+export function splitGroupBounds(
+  bounds: NonNullable<SidebarDropTarget["bounds"]>,
+  group: string | null,
+  splitGroups: ReadonlyMap<string, readonly string[]>,
+  groupOf: (key: string) => string | undefined,
+) {
+  const place = (key: string | null) => {
+    const id = key === null ? undefined : groupOf(key);
+    return id === undefined || id === group ? key : (splitGroups.get(id)?.[0] ?? key);
+  };
+  return { before: place(bounds.before), after: place(bounds.after) };
+}
+
+/**
+ * Corrects a drop of `activeKey`, one of the `members` of `group` in stored order. The rows do
+ * not always follow that order, so the next row is not always the group's next holder.
+ */
+export function dropFromGroup<
+  T extends Pick<SidebarDropTarget, "bounds" | "group"> & { readonly heir?: string },
+>(target: T, activeKey: string, group: string, members: readonly string[]) {
+  const { heir: _, ...rest } = target;
+  const next = members.find((key) => key !== activeKey);
+  const place = (key: string | null) =>
+    next !== undefined && key !== null && members.includes(key) ? next : key;
+  return {
+    ...rest,
+    ...(next !== undefined && members[0] === activeKey ? { heir: next } : {}),
+    ...(target.bounds && target.group !== group
+      ? { bounds: { before: place(target.bounds.before), after: place(target.bounds.after) } }
+      : {}),
+  };
+}
+
+type SidebarGroupMember = Pick<SidebarThreadSummary, "environmentId" | "id" | "group">;
+
+/**
  * The key writes that move a group to `target`. `members` are the group's threads that hold a
  * place in the section, in order. They take new keys in a row, so the group stays one block.
  */
