@@ -109,21 +109,58 @@ const readTree = Effect.fn("readThreadBranches")(function* (
     WHERE t.deleted_at IS NULL
     ORDER BY t.created_at, t.thread_id`;
   const { order, agents, parents, byId, owner } = orderBranches(origins, selected);
-  if (order.length < 2) return { rows: [], messages: [] };
+  // A thread alone is a tree once it has subagents.
+  if (order.length < 2 && !order.some((id) => agents.has(id))) return { rows: [], messages: [] };
   // The bar ends at the last run: updated_at also moves when a thread is settled or renamed.
-  const details = yield* sql<{ id: ThreadId; updated: string; model: string; settled: number }>`
+  const details = yield* sql<{
+    id: ThreadId;
+    updated: string;
+    model: string;
+    settled: number;
+    archived: number;
+  }>`
     SELECT t.thread_id AS id,
       coalesce((
         SELECT max(max(r.requested_at, coalesce(r.completed_at, r.requested_at)))
         FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id
       ), t.created_at) AS updated,
       coalesce(json_extract(t.payload_json, '$.modelSelection.model'), t.default_provider) AS model,
-      (t.archived_at IS NOT NULL OR json_extract(t.payload_json, '$.settledAt') IS NOT NULL) AS settled
+      json_extract(t.payload_json, '$.settledAt') IS NOT NULL AS settled,
+      t.archived_at IS NOT NULL AS archived
     FROM orchestration_v2_projection_threads t WHERE t.thread_id IN ${sql.in(order)}`;
   const byDetail = new Map(details.map((row) => [row.id, row]));
   const members = yield* encodeIds(
     order.flatMap((id) => [id, ...(agents.get(id) ?? []).map((agent) => agent.id)]),
   );
+  // One unreadable payload must not hide the tree.
+  const readable = sql.literal("CASE WHEN json_valid(payload_json) THEN payload_json END");
+
+  // A follow-up adds a record for the same child, and a prompt typed into the child only a run.
+  // The latest start holds the status, but a task at work wins, as in the thread relationships of
+  // the client. A record also changes when its result is read, so updated_at does not order them.
+  // A queued message that is held, or left the queue before it ran, is no run of the child.
+  const states = yield* sql<{ id: ThreadId; status: string; started: string; recorded: string }>`
+    SELECT child_thread_id AS id,
+      CASE WHEN status = 'idle' AND json_extract(${readable}, '$.parked') THEN 'waiting'
+        ELSE status END AS status,
+      coalesce(started_at, updated_at) AS started,
+      coalesce(completed_at, updated_at) AS recorded, subagent_id AS source
+    FROM orchestration_v2_projection_subagents
+    WHERE child_thread_id IN (SELECT value FROM json_each(${members}))
+    UNION ALL
+    SELECT thread_id, status, max(requested_at), requested_at, run_id
+    FROM orchestration_v2_projection_runs
+    WHERE thread_id IN (SELECT value FROM json_each(${members}))
+      AND NOT (status = 'cancelled' AND json_extract(${readable}, '$.startedAt') IS NULL)
+      AND NOT (status = 'queued' AND json_extract(${readable}, '$.queueHeld') IS 1)
+    GROUP BY thread_id
+    ORDER BY started, source`;
+  const atWork = (status: string) => status === "running" || status === "waiting";
+  const byState = new Map<ThreadId, (typeof states)[number]>();
+  for (const state of states) {
+    const known = byState.get(state.id);
+    if (!known || atWork(state.status) || !atWork(known.status)) byState.set(state.id, state);
+  }
   const linked = yield* sql<{ id: ThreadId; pulls: string }>`
     SELECT thread_id AS id, json_extract(payload_json, '$.pullRequests') AS pulls
     FROM orchestration_v2_projection_threads
@@ -151,7 +188,14 @@ const readTree = Effect.fn("readThreadBranches")(function* (
       updated: detail.updated,
       model: detail.model,
       settled: !!detail.settled,
-      agents: (agents.get(id) ?? []).map(({ id, title, created }) => ({ id, title, created })),
+      archived: !!detail.archived,
+      agents: (agents.get(id) ?? []).map(({ id, title, created }) => ({
+        id,
+        title,
+        created,
+        status: byState.get(id)?.status ?? "idle",
+        recorded: byState.get(id)?.recorded ?? created,
+      })),
       pulls: [...(pulls.get(id)?.values() ?? [])],
     };
   });

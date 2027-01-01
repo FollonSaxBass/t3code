@@ -270,7 +270,7 @@ import {
   restrictBelowSidebarLabel,
   restrictCarriedRowsToScrollContent,
 } from "./Sidebar.drag";
-import { ThreadBranchesDialog } from "./ThreadBranchesDialog";
+import { openThreadBranches } from "./threadBranchesPanelStore";
 import { SidebarPointerSensor } from "./Sidebar.pointer";
 import { createSidebarListMotion } from "./Sidebar.motion";
 import { createSidebarShiftGuard } from "./Sidebar.shiftGuard";
@@ -1215,7 +1215,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   );
   const queuePendingFileDrop = useSidebarPendingFileDropStore((s) => s.queuePendingFileDrop);
   const clearPendingFileDrop = useSidebarPendingFileDropStore((s) => s.clearPendingFileDrop);
-  const [branchRef, setBranchRef] = useState<ScopedThreadRef | null>(null);
   const [renamingThreadRef, setRenamingThreadRef] = useState<ScopedThreadRef | null>(null);
   const canOperateRenamingThread = useEnvironmentScope(
     renamingThreadRef?.environmentId ?? null,
@@ -3734,7 +3733,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         )
           return;
         if (clicked.value === "branches") {
-          setBranchRef(threadRef);
+          openThreadBranches(threadRef);
           return;
         }
         if (clicked.value?.startsWith("snooze:")) {
@@ -4058,13 +4057,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const newThreadInProjectShortcutLabel = shortcutLabelForCommand(keybindings, "chat.newLocal");
   return (
     <SidebarFolderDrop>
-      {branchRef && (
-        <ThreadBranchesDialog
-          thread={branchRef}
-          close={() => setBranchRef(null)}
-          navigate={navigateToThread}
-        />
-      )}
       <SidebarChromeHeader isElectron={isElectron} />
       <SidebarContent
         ref={sidebarContentRef}

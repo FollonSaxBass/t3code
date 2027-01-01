@@ -48,6 +48,7 @@ import { RecentThreadSwitcher } from "./recentThreads/RecentThreadSwitcher";
 import ThreadSidebar from "./Sidebar";
 import { SidebarBrandWidthProbe } from "./sidebar/SidebarChrome";
 import { isAppModalPage } from "./sidebar/mainAppLocation";
+import { ThreadBranchesPanel } from "./ThreadBranchesPanel";
 import type { SidebarRouteReveal } from "./sidebar/routeReveal";
 import { useSidebarStageBackdropVariant } from "./SidebarStageBackdrop";
 import {
@@ -523,6 +524,15 @@ export function AppSidebarLayout({
           </>
         ) : null}
         {children}
+        {showSidebar ? (
+          <ThreadBranchesPanel
+            sidebarWidth={clampThreadSidebarWidth(
+              sidebarWidth,
+              sidebarMinimumWidth,
+              sidebarMaximumWidth,
+            )}
+          />
+        ) : null}
         <BackgroundThreadAnnouncer />
         <RecentThreadSwitcher />
         <SidebarControl showSidebar={showSidebar} />

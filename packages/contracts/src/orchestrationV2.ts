@@ -5054,8 +5054,16 @@ export const ThreadBranch = Schema.Struct({
   updated: Schema.String,
   model: Schema.String,
   settled: Schema.Boolean,
+  archived: Schema.Boolean,
   agents: Schema.Array(
-    Schema.Struct({ id: ThreadId, title: Schema.String, created: Schema.String }),
+    Schema.Struct({
+      id: ThreadId,
+      title: Schema.String,
+      created: Schema.String,
+      status: Schema.String,
+      /** When `status` was written. */
+      recorded: Schema.String,
+    }),
   ),
   pulls: Schema.Array(
     Schema.Struct({ url: Schema.String, repository: Schema.String, number: Schema.Number }),
