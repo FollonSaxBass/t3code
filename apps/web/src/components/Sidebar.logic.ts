@@ -280,6 +280,10 @@ type SidebarDropTarget = {
   readonly heir?: string;
   /** The members that list above the dropped thread in the group it ends in, in order. */
   readonly above?: readonly string[];
+  /** What bounds the group the thread joins from above. */
+  readonly floor?: string | null;
+  /** The rows do not follow the stored order, so a drop that keeps the rows still needs a key. */
+  readonly exact?: boolean;
   /** The row keeps its place and its group, so the drop changes nothing. */
   readonly stays?: true;
 };
@@ -429,7 +433,9 @@ export function resolveSidebarDropTarget(
   if (joins) while (inGroup(moved[top - 1], group)) top -= 1;
   return {
     ...(heir === undefined ? {} : { heir }),
-    ...(joins ? { above: moved.slice(top, at).map(sidebarListItemId) } : {}),
+    ...(joins
+      ? { above: moved.slice(top, at).map(sidebarListItemId), floor: lead(top - 2, -1) }
+      : {}),
     ...(at === activeIndex && group === own ? { stays: true as const } : {}),
     section,
     pinnedOrder,
@@ -652,7 +658,7 @@ export function planSidebarThreadDrop(input: {
   readonly supportsSettlement?: boolean;
   readonly target: Pick<
     SidebarDropTarget,
-    "section" | "pinnedOrder" | "activeOrder" | "bounds" | "heir" | "above" | "stays"
+    "section" | "pinnedOrder" | "activeOrder" | "bounds" | "heir" | "above" | "exact" | "stays"
   >;
   readonly pinnedOrder: readonly string[];
   readonly pinnedKeysById: ReadonlyMap<string, string | null | undefined>;
@@ -787,6 +793,7 @@ export function planSidebarThreadDrop(input: {
       if (
         activeSection === "active" &&
         target.heir === undefined &&
+        !target.exact &&
         order.length === activeOrder.length &&
         order.every((key, index) => key === activeOrder[index])
       ) {
@@ -810,6 +817,7 @@ export function planSidebarThreadDrop(input: {
       if (
         activeSection === "pinned" &&
         target.heir === undefined &&
+        !target.exact &&
         order.length === pinnedOrder.length &&
         order.every((key, index) => key === pinnedOrder[index])
       ) {

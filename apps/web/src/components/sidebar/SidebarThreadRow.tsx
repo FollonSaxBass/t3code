@@ -945,7 +945,9 @@ type SidebarThreadRowProps = {
   // "folder-multiline" adds the card's top and bottom line items under it.
   // "outline" is a row under a thread group.
   variant: "card" | "slim" | "folder" | "folder-multiline" | "outline";
-  /** Outline rows: the last row ends the group's connector line. */
+  launchDepth?: number;
+  hasChildren?: boolean;
+  /** Outline rows: the last row ends the group connector. */
   lastInGroup?: boolean | undefined;
   /** The heading of this row's group is being dragged, and the row moves with it. */
   followsGroupDrag?: boolean | undefined;
@@ -2079,6 +2081,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
 
   if (variant !== "card") {
     const outline = variant === "outline";
+    const depth = outline && props.dragInGroup !== false ? (props.launchDepth ?? 0) : 0;
+    const indent = Math.min(depth, 7) * 16;
     const multiline = variant === "folder-multiline" || outline;
     const inFolder = variant === "folder" || multiline;
     // content-visibility clips a box's contents to that box, and an outline row's connector crosses
@@ -2112,11 +2116,22 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     return (
       <li
         data-thread-item={threadKey}
+        data-thread-depth={outline ? depth : undefined}
+        data-thread-has-children={outline && props.hasChildren ? "true" : undefined}
         data-thread-group-color={
           thread.group?.icon && "color" in thread.group.icon ? thread.group.icon.color : undefined
         }
         data-sidebar-section={props.section}
         {...sortableRootProps}
+        style={
+          outline
+            ? {
+                ...sortableRootProps.style,
+                paddingInlineStart:
+                  props.dragInGroup === false ? 0 : `calc(var(--spacing) * 5 + ${indent}px)`,
+              }
+            : sortableRootProps.style
+        }
         {...(fileDropHandlers ?? {})}
         className={cn(
           "list-none",
@@ -2133,6 +2148,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           // translucent lines add up there. It ends at the row surface.
           <span
             aria-hidden
+            style={{ width: `calc(var(--spacing) * 2 + ${indent}px)` }}
             className={cn(
               "pointer-events-none absolute start-3 -top-px bottom-0 w-2",
               "text-sidebar-foreground",

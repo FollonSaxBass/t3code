@@ -56,6 +56,8 @@ import {
   THREAD_LIST_SETTLED_PAGE_COUNT,
 } from "@t3tools/client-runtime/state/thread-list";
 import { availableSelectedKeys } from "@t3tools/client-runtime/state/thread-selection";
+import { storedDropTarget } from "./sidebar/dropTarget";
+import { sidebarLaunchTree } from "./sidebar/launchTree";
 import { activeSortKeys, sortSettledThreads } from "@t3tools/client-runtime/state/thread-sort";
 import {
   pinnedThreadsByGroup,
@@ -247,8 +249,6 @@ import {
   resolveSidebarDropTarget,
   resolveSidebarDropVerb,
   resolveSidebarReorderableThreadKeys,
-  dropFromGroup,
-  splitGroupBounds,
   splitGroupOrder,
   resolveThreadLastVisitedAt,
   shouldCreateNewThreadInCurrentProject,
@@ -673,8 +673,7 @@ function useSidebarThreads(input: {
     clockKey: `${snoozeWakeClock}:${inboxReturnsVersion}`,
   });
 
-  const { pinnedThreads, activeThreads, workingThreads, snoozedThreads, settledThreads } =
-    partition;
+  const { workingThreads, snoozedThreads, settledThreads } = partition;
   // Older settled threads load in pages; the shelf lists them only as far as they are loaded.
   const olderSettledShelf = useOlderSettledShelf({
     scopes: resolveOlderSettledScopes({
@@ -701,13 +700,19 @@ function useSidebarThreads(input: {
     olderSettledShelf,
     shelves.listedSettledThreads,
   );
-  const {
-    settledCount,
-    hiddenSettledCount,
-    renderedSettledThreads,
-    visibleSnoozedThreads,
-    visibleWorkingThreads,
-  } = shelves;
+  const { settledCount, hiddenSettledCount } = shelves;
+  const launchTree = sidebarLaunchTree(threads, [
+    partition.pinnedThreads,
+    folderGroups === null ? partition.activeThreads : [],
+    shelves.visibleWorkingThreads,
+    shelves.visibleSnoozedThreads,
+    shelves.renderedSettledThreads,
+  ]);
+  const pinnedThreads = launchTree.ordered[0]!;
+  const activeThreads = folderGroups === null ? launchTree.ordered[1]! : partition.activeThreads;
+  const visibleWorkingThreads = launchTree.ordered[2]!;
+  const visibleSnoozedThreads = launchTree.ordered[3]!;
+  const renderedSettledThreads = launchTree.ordered[4]!;
   const projectFolders =
     folderGroups === null
       ? null
@@ -756,6 +761,9 @@ function useSidebarThreads(input: {
   }
   return {
     ...partition,
+    launchTree,
+    pinnedThreads,
+    activeThreads,
     workingShelfEnabled,
     threads,
     searchableThreads:
@@ -1564,6 +1572,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     renderedSettledThreads,
     visibleSnoozedThreads,
     visibleWorkingThreads,
+    launchTree,
     orderedThreadKeys: allOrderedThreadKeys,
     threadByKey,
     settledThreadKeys,
@@ -2909,11 +2918,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     // Between folders, only a drag within Pinned changes the list.
     if (projectFolders !== null && (listed !== "pinned" || target.section !== "pinned"))
       return null;
-    if (target.bounds && target.section === "active" && splitGroups.size) {
-      const groupOf = (key: string) => orderedByKey.get(key)?.group?.id;
-      const bounds = splitGroupBounds(target.bounds, target.group, splitGroups, groupOf);
-      target = { ...target, bounds };
-    }
+    target = storedDropTarget({
+      target,
+      activeKey,
+      listed,
+      launchTree,
+      splitGroups,
+      threads: orderedByKey,
+      keysById: target.section === "pinned" ? pinnedKeysById : activeKeysById,
+    });
+    if (target === null) return null;
     if (outline) {
       const pinned = target.section === "pinned";
       const order = pinned ? target.pinnedOrder : target.activeOrder;
@@ -2949,11 +2963,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     }
     const thread = threadByKey.get(activeKey);
     if (thread === undefined || listed === undefined) return null;
-    if (thread.group && listed === target.section) {
-      const groupId = thread.group.id;
-      const members = listed === "active" ? splitGroups.get(groupId) : undefined;
-      if (members) target = dropFromGroup(target, activeKey, groupId, members);
-    }
     // An unpinned member of a pinned group lists under Pinned. A drop there pins it.
     const source = listed === "pinned" && thread.pinnedAt == null ? "active" : listed;
     const plan = planSidebarThreadDrop({
@@ -2996,6 +3005,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         group === undefined ||
         target.section !== source ||
         target.heir !== undefined ||
+        target.exact ||
         order.length !== current.length ||
         order.some((key, index) => key !== current[index])
       )
@@ -4374,6 +4384,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           }
                           thread={thread}
                           variant={rowVariant}
+                          launchDepth={
+                            outline?.collapsed ? 0 : (launchTree.depth.get(threadKey) ?? 0)
+                          }
+                          hasChildren={!outline?.collapsed && launchTree.branches.has(threadKey)}
                           lastInGroup={
                             outline?.collapsed === true || outline?.members.at(-1) === thread
                           }

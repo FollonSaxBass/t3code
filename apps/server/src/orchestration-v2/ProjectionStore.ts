@@ -2688,6 +2688,21 @@ const runlessWorkActivityStatus = (
 ): NonNullable<OrchestrationV2ThreadShell["activityRunStatus"]> | null =>
   status === "pending" ? "starting" : status === "running" || status === "waiting" ? status : null;
 
+// Match ThreadBranches for local launches. Older threads only recorded the first user message's sender.
+// A captain that takes a thread over, here or on a linked machine, did not launch it.
+function shellLauncher(thread: OrchestrationV2AppThread, firstSender?: string | null) {
+  const lineage = thread.takenOver?.lineage ?? thread.lineage;
+  if (
+    lineage.relationshipToParent != null ||
+    lineage.workflowStep ||
+    (thread.delegatedFrom != null && thread.delegatedFrom.claimId === undefined) ||
+    thread.launchedFrom?.environmentId != null
+  )
+    return {};
+  const id = thread.launchedFrom?.threadId ?? (thread.group ? firstSender : null);
+  return typeof id === "string" && id.length > 0 ? { launcherThreadId: ThreadId.make(id) } : {};
+}
+
 export function threadShellFromProjection(
   projection: OrchestrationV2ThreadProjection,
 ): OrchestrationV2ThreadShell {
@@ -2819,6 +2834,10 @@ export function threadShellFromProjection(
       ? {}
       : { activeOrderAt: projection.thread.activeOrderAt ?? null }),
     lineage: projection.thread.lineage,
+    ...shellLauncher(
+      projection.thread,
+      projection.messages.find((message) => message.role === "user")?.senderThreadId,
+    ),
     forkedFrom: projection.thread.forkedFrom,
     activeProviderThreadId: projection.thread.activeProviderThreadId,
     ...(projection.thread.historyOrigin === undefined
@@ -3109,6 +3128,7 @@ function shellStatusFromStoredRunStatus(status: string | null): OrchestrationV2S
 }
 
 function shellFromState(input: {
+  readonly firstSender: string | null;
   readonly state: ShellThreadState;
   readonly visibleItemCount: number;
 }): OrchestrationV2ThreadShell {
@@ -3139,6 +3159,7 @@ function shellFromState(input: {
       ? {}
       : { activeOrderAt: input.state.thread.activeOrderAt ?? null }),
     lineage: input.state.thread.lineage,
+    ...shellLauncher(input.state.thread, input.firstSender),
     forkedFrom: input.state.thread.forkedFrom,
     activeProviderThreadId: input.state.thread.activeProviderThreadId,
     ...(input.state.thread.historyOrigin === undefined
@@ -15309,10 +15330,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     ) {
       if (threadRows.length === 0) return null;
       const threadIds: Array<ThreadId> = [];
+      const legacyIds: ThreadId[] = [];
       const forkIds: Array<ThreadId> = [];
       const activeRunIds: Array<string> = [];
       for (const row of threadRows) {
         const id = ThreadId.make(row.thread_id);
+        // Keep the full list query unchanged and the first-message lookup in this snapshot.
+        // Only grouped rows can use the fallback. The shell decoder validates the payload later.
+        if (
+          /"group"\s*:\s*\{/.test(row.payload_json) &&
+          !/"launchedFrom"\s*:\s*\{/.test(row.payload_json)
+        )
+          legacyIds.push(id);
         threadIds.push(id);
         if (row.inherits_history === 1) forkIds.push(id);
         if (row.active_run_id !== null && row.active_run_status === "running") {
@@ -15329,10 +15358,22 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         WHERE turn_item_id IN (SELECT value FROM json_each(${encodeIdList(ids)}))`
         : [];
       const forkRows = forkIds.length === 0 ? [] : yield* selectShellForkRows(forkIds);
+      const firstSenders =
+        legacyIds.length === 0
+          ? []
+          : yield* sql<{ thread_id: string; sender: string | null }>`
+        SELECT ids.value AS thread_id, (
+          SELECT CASE WHEN json_valid(m.payload_json) THEN json_extract(m.payload_json, '$.senderThreadId') END
+          FROM orchestration_v2_projection_messages m
+          WHERE m.thread_id = ids.value AND m.role = 'user'
+          ORDER BY m.created_at, m.message_id LIMIT 1
+        ) AS sender FROM json_each(${encodeIdList(legacyIds)}) ids
+      `.pipe(Effect.mapError(shellSnapshotReadError));
       return {
         threadRows,
         overlay,
         existing: new Set(stored.map((row) => row.turn_item_id)),
+        firstSenders: new Map(firstSenders.map((row) => [row.thread_id, row.sender])),
         forkRows,
         runRows: forkRows.length === 0 ? [] : yield* selectShellForkRuns(forkRows),
         shellItemCountRows: yield* selectShellItemCounts(threadIds),
@@ -15374,7 +15415,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             id = fork.sourceId;
           }
         }
-        shells.push(shellFromState({ state, visibleItemCount }));
+        shells.push(
+          shellFromState({
+            state,
+            visibleItemCount,
+            firstSender: rows.firstSenders.get(row.thread_id) ?? null,
+          }),
+        );
       }
       return shells;
     });
